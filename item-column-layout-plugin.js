@@ -13,9 +13,11 @@ ItemColumnLayoutPlugin = {
     prefOriginalLayout: "itemColumnLayout.originalLayout",
     prefLastPreset: "itemColumnLayout.lastPreset",
     prefElasticTitleEnabled: "itemColumnLayout.elasticTitleEnabled",
+    prefHorizontalTitleResizeEnabled: "itemColumnLayout.horizontalTitleResizeEnabled",
     menuLabel: "条目列宽布局",
     autoLabel: "自动保持标题优先布局",
     elasticTitleLabel: "Finder 式标题弹性列（实验）",
+    horizontalTitleResizeLabel: "拖动标题列时横向扩展（实验）",
     titlePresetLabel: "应用标题优先布局",
     compactPresetLabel: "应用紧凑标题布局",
     balancedPresetLabel: "应用均衡信息布局",
@@ -71,11 +73,15 @@ ItemColumnLayoutPlugin = {
       separator: null,
       menu: null,
       popup: null,
+      style: this.injectStyles(document),
       resizeHandler: null,
       originalChangeCollectionTreeRow: null,
       patchedItemsView: null,
       patchedVirtualizedTable: null,
       originalVirtualizedHandlers: null,
+      finderResize: null,
+      horizontalScrollElement: null,
+      horizontalScrollListener: null,
       retryCount: 0,
       applyTimer: null,
       isApplyingPreset: false
@@ -108,11 +114,16 @@ ItemColumnLayoutPlugin = {
       state.patchedItemsView.changeCollectionTreeRow = state.originalChangeCollectionTreeRow;
     }
     this.unpatchVirtualizedTable(state);
+    this.teardownHorizontalScrollSync(state);
+    this.disableHorizontalTableMode(window);
     if (state.menu) {
       state.menu.remove();
     }
     if (state.separator) {
       state.separator.remove();
+    }
+    if (state.style) {
+      state.style.remove();
     }
 
     this.windowStates.delete(window);
@@ -178,6 +189,22 @@ ItemColumnLayoutPlugin = {
     }
     elasticItem.disabled = !ready;
     state.popup.appendChild(elasticItem);
+
+    const horizontalItem = this.createMenuItem(window, this.config.horizontalTitleResizeLabel, async () => {
+      const nextValue = !this.getHorizontalTitleResizeEnabled();
+      this.setBoolPref(this.config.prefHorizontalTitleResizeEnabled, nextValue);
+      if (!nextValue) {
+        this.disableHorizontalTableMode(window);
+      } else {
+        await this.applyPreset(window, this.getStringPref(this.config.prefLastPreset, "title"), { saveOriginal: true });
+      }
+    });
+    horizontalItem.setAttribute("type", "checkbox");
+    if (this.getHorizontalTitleResizeEnabled()) {
+      horizontalItem.setAttribute("checked", "true");
+    }
+    horizontalItem.disabled = !ready;
+    state.popup.appendChild(horizontalItem);
 
     state.popup.appendChild(this.createSeparator(window));
 
@@ -268,13 +295,36 @@ ItemColumnLayoutPlugin = {
 
     const plugin = this;
     const originalHandlers = {
+      handleResizerDragStart: vt._handleResizerDragStart,
+      handleResizerDrag: vt._handleResizerDrag,
       handleResizerDragStop: vt._handleResizerDragStop,
       handleColumnDragStop: vt._handleColumnDragStop,
       resetColumns: vt._resetColumns
     };
 
+    if (typeof originalHandlers.handleResizerDragStart === "function") {
+      vt._handleResizerDragStart = function (index, event) {
+        if (plugin.shouldUseFinderResize(window, this, index)) {
+          return plugin.handleFinderResizeStart(window, state, this, index, event);
+        }
+        return originalHandlers.handleResizerDragStart.apply(this, [index, event]);
+      };
+    }
+
+    if (typeof originalHandlers.handleResizerDrag === "function") {
+      vt._handleResizerDrag = function (event) {
+        if (state.finderResize) {
+          return plugin.handleFinderResizeDrag(window, state, this, event, false);
+        }
+        return originalHandlers.handleResizerDrag.apply(this, [event]);
+      };
+    }
+
     if (typeof originalHandlers.handleResizerDragStop === "function") {
       vt._handleResizerDragStop = function (...args) {
+        if (state.finderResize) {
+          return plugin.handleFinderResizeDrag(window, state, this, args[0], true);
+        }
         const result = originalHandlers.handleResizerDragStop.apply(this, args);
         plugin.afterColumnInteraction(window, state, "column resize");
         return result;
@@ -310,6 +360,12 @@ ItemColumnLayoutPlugin = {
     }
     const vt = state.patchedVirtualizedTable;
     const handlers = state.originalVirtualizedHandlers;
+    if (handlers.handleResizerDragStart) {
+      vt._handleResizerDragStart = handlers.handleResizerDragStart;
+    }
+    if (handlers.handleResizerDrag) {
+      vt._handleResizerDrag = handlers.handleResizerDrag;
+    }
     if (handlers.handleResizerDragStop) {
       vt._handleResizerDragStop = handlers.handleResizerDragStop;
     }
@@ -321,6 +377,119 @@ ItemColumnLayoutPlugin = {
     }
     state.patchedVirtualizedTable = null;
     state.originalVirtualizedHandlers = null;
+    state.finderResize = null;
+  },
+
+  shouldUseFinderResize(window, vt, index) {
+    if (!this.getElasticTitleEnabled() || !this.getHorizontalTitleResizeEnabled()) {
+      return false;
+    }
+    const columns = this.getVisibleColumnsFromVirtualizedTable(vt);
+    const leftColumn = columns[index - 1];
+    if (!leftColumn) {
+      return false;
+    }
+    return leftColumn.dataKey === "title" || Boolean(leftColumn.primary);
+  },
+
+  handleFinderResizeStart(window, state, vt, index, event) {
+    if (!event || event.button !== 0) {
+      return false;
+    }
+    event.stopPropagation();
+    vt.isHeaderMouseUp = false;
+    const data = this.getFinderResizeData(window, vt, index, event);
+    if (!data) {
+      return false;
+    }
+    state.finderResize = data;
+    this.setupHorizontalScrollSync(window, state, vt);
+    this.setHorizontalTableWidth(window, vt, data.startTotalWidth);
+    if (typeof vt.setState === "function") {
+      vt.setState({ resizing: index });
+    }
+    vt._isMouseDrag = true;
+    return true;
+  },
+
+  handleFinderResizeDrag(window, state, vt, event, storePrefs) {
+    if (!state.finderResize || !event) {
+      return false;
+    }
+    event.stopPropagation();
+    const resize = state.finderResize;
+    const contentX = this.getContentXForEvent(window, vt, event);
+    const minTitleWidth = Math.max(180, resize.titleMinWidth || 0);
+    const newTitleWidth = Math.max(minTitleWidth, Math.round(contentX - resize.titleStart));
+    const widths = Object.assign({}, resize.startWidths, {
+      [resize.titleDataKey]: newTitleWidth
+    });
+    const totalWidth = Object.values(widths).reduce((sum, width) => sum + Number(width || 0), 0);
+    this.setHorizontalTableWidth(window, vt, totalWidth);
+    vt._columns.onResize(widths, Boolean(storePrefs));
+    this.refreshVirtualizedTable(vt);
+    if (storePrefs) {
+      state.finderResize = null;
+      if (typeof vt.setState === "function") {
+        vt.setState({ resizing: null });
+      }
+    }
+    return true;
+  },
+
+  getFinderResizeData(window, vt, index, event) {
+    const columns = this.getVisibleColumnsFromVirtualizedTable(vt);
+    const titleColumn = columns[index - 1];
+    if (!titleColumn) {
+      return null;
+    }
+    const widths = this.getCurrentVisibleColumnWidths(window, vt, columns);
+    let titleStart = 0;
+    for (const column of columns) {
+      if (column.dataKey === titleColumn.dataKey) {
+        break;
+      }
+      titleStart += widths[column.dataKey] || 0;
+    }
+    return {
+      titleDataKey: titleColumn.dataKey,
+      titleStart,
+      titleMinWidth: Number(titleColumn.minWidth) || 180,
+      startWidths: widths,
+      startTotalWidth: Object.values(widths).reduce((sum, width) => sum + Number(width || 0), 0),
+      startContentX: this.getContentXForEvent(window, vt, event)
+    };
+  },
+
+  getVisibleColumnsFromVirtualizedTable(vt) {
+    if (!vt || typeof vt._getColumns !== "function") {
+      return [];
+    }
+    return vt._getColumns().filter((column) => !column.hidden).sort((a, b) => a.ordinal - b.ordinal);
+  },
+
+  getCurrentVisibleColumnWidths(window, vt, columns) {
+    const widths = {};
+    const document = window.document;
+    for (const column of columns) {
+      const cell = document.querySelector(`#${vt.props.id} .virtualized-table-header .cell.${this.escapeCSS(window, column.dataKey)}`);
+      const rect = cell && cell.getBoundingClientRect();
+      widths[column.dataKey] = rect && rect.width ? Math.round(rect.width) : Math.round(Number(column.width) || this.getTargetColumnWidth(column, "title"));
+    }
+    return widths;
+  },
+
+  getContentXForEvent(window, vt, event) {
+    const document = window.document;
+    const table = document.getElementById(vt.props.id)
+      || document.querySelector(`#${vt.props.id}`)
+      || document.querySelector("#zotero-items-tree .virtualized-table");
+    if (!table) {
+      return 0;
+    }
+    const rect = table.getBoundingClientRect();
+    const scroller = this.getHorizontalScroller(window, vt);
+    return event.clientX - rect.left + (scroller ? scroller.scrollLeft : 0);
   },
 
   afterColumnInteraction(window, state, reason) {
@@ -385,6 +554,14 @@ ItemColumnLayoutPlugin = {
       this.patchVirtualizedTable(window, state || {}, itemTree);
       if (this.getElasticTitleEnabled()) {
         this.applyElasticTitleMode(itemTree, layout);
+      }
+      if (this.getHorizontalTitleResizeEnabled()) {
+        this.setupHorizontalScrollSync(window, state || {}, vt);
+        this.setHorizontalTableWidth(
+          window,
+          vt,
+          Object.values(layout.widths).reduce((sum, width) => sum + Number(width || 0), 0)
+        );
       }
       vt._columns.onResize(layout.widths, true);
       if (typeof vt.rerender === "function") {
@@ -553,14 +730,95 @@ ItemColumnLayoutPlugin = {
     }
   },
 
+  setHorizontalTableWidth(window, vt, width) {
+    if (!this.getHorizontalTitleResizeEnabled()) {
+      return;
+    }
+    const root = this.getItemsTreeRoot(window);
+    if (!root) {
+      return;
+    }
+    const viewportWidth = this.getItemTreeViewportWidth(window, vt);
+    const tableWidth = Math.max(Math.ceil(width || 0), viewportWidth);
+    root.classList.add("item-column-layout-horizontal");
+    root.style.setProperty("--item-column-layout-table-width", `${tableWidth}px`);
+  },
+
+  disableHorizontalTableMode(window) {
+    const root = this.getItemsTreeRoot(window);
+    if (!root) {
+      return;
+    }
+    root.classList.remove("item-column-layout-horizontal");
+    root.style.removeProperty("--item-column-layout-table-width");
+    root.style.removeProperty("--item-column-layout-scroll-left");
+  },
+
+  setupHorizontalScrollSync(window, state, vt) {
+    const scroller = this.getHorizontalScroller(window, vt);
+    if (!scroller || !state) {
+      return;
+    }
+    if (state.horizontalScrollElement === scroller) {
+      this.syncHorizontalHeader(window, scroller);
+      return;
+    }
+    this.teardownHorizontalScrollSync(state);
+    const listener = () => this.syncHorizontalHeader(window, scroller);
+    scroller.addEventListener("scroll", listener);
+    state.horizontalScrollElement = scroller;
+    state.horizontalScrollListener = listener;
+    this.syncHorizontalHeader(window, scroller);
+  },
+
+  teardownHorizontalScrollSync(state) {
+    if (!state || !state.horizontalScrollElement || !state.horizontalScrollListener) {
+      return;
+    }
+    state.horizontalScrollElement.removeEventListener("scroll", state.horizontalScrollListener);
+    state.horizontalScrollElement = null;
+    state.horizontalScrollListener = null;
+  },
+
+  syncHorizontalHeader(window, scroller) {
+    const root = this.getItemsTreeRoot(window);
+    if (!root || !scroller) {
+      return;
+    }
+    root.style.setProperty("--item-column-layout-scroll-left", `${scroller.scrollLeft || 0}px`);
+  },
+
+  getHorizontalScroller(window, vt) {
+    const document = window.document;
+    if (vt && vt._jsWindowID) {
+      const element = document.getElementById(vt._jsWindowID);
+      if (element) {
+        return element;
+      }
+    }
+    return document.querySelector("#zotero-items-tree .virtualized-table-body");
+  },
+
+  getItemsTreeRoot(window) {
+    return window.document.getElementById("zotero-items-tree");
+  },
+
+  getItemTreeViewportWidth(window, vt) {
+    const scroller = this.getHorizontalScroller(window, vt);
+    if (scroller && scroller.clientWidth) {
+      return Math.max(640, Math.floor(scroller.clientWidth));
+    }
+    const pane = window.document.querySelector("#zotero-items-pane");
+    const rect = pane && pane.getBoundingClientRect();
+    return Math.max(640, Math.floor(rect && rect.width ? rect.width : 1200));
+  },
+
   clearColumnFlexLock(vt, dataKey) {
     try {
       if (!vt || !vt._columns || !vt._columns._stylesheet || !vt._columns._columnStyleMap) {
         return;
       }
-      const escapedDataKey = typeof CSS !== "undefined" && CSS.escape
-        ? CSS.escape(dataKey)
-        : String(dataKey).replace(/[^a-zA-Z0-9_-]/g, "\\$&");
+      const escapedDataKey = this.escapeCSS(null, dataKey);
       const styleIndex = vt._columns._columnStyleMap[escapedDataKey];
       if (typeof styleIndex !== "number") {
         return;
@@ -857,12 +1115,13 @@ ItemColumnLayoutPlugin = {
       Zotero.alert(window, this.config.alertTitle, "当前条目列表尚未加载，无法恢复默认布局。");
       return;
     }
-    const confirmed = window.confirm("这会清除当前视图的列宽、列顺序和列显示偏好，并关闭自动标题优先布局和 Finder 式标题弹性列。是否继续？");
+    const confirmed = window.confirm("这会清除当前视图的列宽、列顺序和列显示偏好，并关闭自动标题优先布局、Finder 式标题弹性列和标题横向扩展。是否继续？");
     if (!confirmed) {
       return;
     }
     this.setBoolPref(this.config.prefAutoEnabled, false);
     this.setBoolPref(this.config.prefElasticTitleEnabled, false);
+    this.setBoolPref(this.config.prefHorizontalTitleResizeEnabled, false);
     itemTree._columnPrefs = {};
     if (typeof itemTree._writeColumnPrefsToFile === "function") {
       await itemTree._writeColumnPrefsToFile(true);
@@ -872,6 +1131,7 @@ ItemColumnLayoutPlugin = {
       await itemTree._resetColumns();
     }
     this.clearAllColumnFlexLocks(this.getItemTree(window) || itemTree);
+    this.disableHorizontalTableMode(window);
     Zotero.alert(window, this.config.alertTitle, "已恢复 Zotero 默认列布局。");
   },
 
@@ -940,18 +1200,31 @@ ItemColumnLayoutPlugin = {
   },
 
   getItemTreeWidth(window, itemTree) {
-    const document = window.document;
-    const tableID = itemTree.id || "item-tree-main";
-    const table = document.getElementById(tableID)
-      || document.querySelector("#zotero-items-tree .virtualized-table")
-      || document.querySelector("#zotero-items-pane .virtualized-table");
-    const header = table && table.querySelector(".virtualized-table-header");
-    const container = header || table || document.querySelector("#zotero-items-pane");
-    if (!container) {
-      return 1200;
-    }
-    const rect = container.getBoundingClientRect();
-    return Math.max(640, Math.floor(rect.width));
+    return this.getItemTreeViewportWidth(window, itemTree && itemTree.tree);
+  },
+
+  injectStyles(document) {
+    const style = document.createElement("style");
+    style.id = "item-column-layout-plugin-style";
+    style.textContent = `
+      #zotero-items-tree.item-column-layout-horizontal .virtualized-table-body {
+        overflow-x: auto !important;
+      }
+
+      #zotero-items-tree.item-column-layout-horizontal .virtualized-table-header,
+      #zotero-items-tree.item-column-layout-horizontal .windowed-list,
+      #zotero-items-tree.item-column-layout-horizontal .row {
+        width: var(--item-column-layout-table-width, 100%) !important;
+        min-width: var(--item-column-layout-table-width, 100%) !important;
+        max-width: none !important;
+      }
+
+      #zotero-items-tree.item-column-layout-horizontal .virtualized-table-header {
+        transform: translateX(calc(-1 * var(--item-column-layout-scroll-left, 0px)));
+      }
+    `;
+    document.documentElement.appendChild(style);
+    return style;
   },
 
   createXULElement(document, tagName) {
@@ -987,6 +1260,18 @@ ItemColumnLayoutPlugin = {
 
   getElasticTitleEnabled() {
     return this.getBoolPref(this.config.prefElasticTitleEnabled, true);
+  },
+
+  getHorizontalTitleResizeEnabled() {
+    return this.getBoolPref(this.config.prefHorizontalTitleResizeEnabled, true);
+  },
+
+  escapeCSS(window, value) {
+    const css = window && window.CSS ? window.CSS : (typeof CSS !== "undefined" ? CSS : null);
+    if (css && typeof css.escape === "function") {
+      return css.escape(String(value));
+    }
+    return String(value).replace(/[^a-zA-Z0-9_-]/g, "\\$&");
   },
 
   hasPrefValue(prefKey) {

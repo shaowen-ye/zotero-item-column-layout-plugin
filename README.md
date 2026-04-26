@@ -16,6 +16,8 @@ Zotero Item Column Layout Optimizer 是一个用于优化 Zotero 条目列表列
 
 从 v0.2.0 开始，插件增加 `Finder 式标题弹性列（实验）`。这个模式会把右侧辅助列固定为较窄但可读的宽度，让标题列成为唯一弹性列，自动吃掉剩余空间。它比单纯设置列宽更接近 Finder 的视觉逻辑：右侧列不再随意摊开，标题列优先获得空间。
 
+从 v0.3.0 开始，插件进一步增加 `拖动标题列时横向扩展（实验）`。拖动 `标题` 右侧分割线时，插件会让条目表格总宽度随标题列一起变大，创建者及其右侧列保持原宽并整体后移；如果总宽度超出可视区域，条目列表底部可以横向滚动。
+
 ### 多种布局预设
 
 `标题优先布局` 适合日常阅读和筛选文献。它不主动隐藏列，只调整当前可见列的宽度，是最保守的模式。
@@ -45,9 +47,10 @@ Zotero Item Column Layout Optimizer 是一个用于优化 Zotero 条目列表列
 1. 点击 `应用标题优先布局`，立即让标题列占据更多空间
 2. 勾选或取消 `自动保持标题优先布局`
 3. 勾选或取消 `Finder 式标题弹性列（实验）`
-4. 点击 `保存当前布局`，保存你手动调整后的列宽
-5. 点击 `恢复保存的布局`，回到之前保存的状态
-6. 点击 `恢复首次安装前布局`，撤回到插件第一次修改前的列布局
+4. 勾选或取消 `拖动标题列时横向扩展（实验）`
+5. 点击 `保存当前布局`，保存你手动调整后的列宽
+6. 点击 `恢复保存的布局`，回到之前保存的状态
+7. 点击 `恢复首次安装前布局`，撤回到插件第一次修改前的列布局
 
 ## 行为边界
 
@@ -58,6 +61,7 @@ Zotero Item Column Layout Optimizer 是一个用于优化 Zotero 条目列表列
 - `紧凑标题布局` 会隐藏部分低频内置列，但可以通过恢复保存布局或默认布局撤回
 - 自动模式只在启动、切换文件夹和窗口大小变化后重新应用，不拦截 Zotero 原生拖拽列宽的鼠标事件
 - `Finder 式标题弹性列（实验）` 会在当前运行时锁定右侧辅助列宽；关闭后会释放这些运行时锁定
+- `拖动标题列时横向扩展（实验）` 会临时允许条目列表横向滚动，使标题列扩宽时右侧列可以整体后移
 
 ## 设置说明
 
@@ -66,6 +70,7 @@ Zotero Item Column Layout Optimizer 是一个用于优化 Zotero 条目列表列
 - `itemColumnLayout.autoEnabled`：是否自动保持标题优先布局
 - `itemColumnLayout.lastPreset`：自动模式使用的最近一次布局预设
 - `itemColumnLayout.elasticTitleEnabled`：是否启用 Finder 式标题弹性列
+- `itemColumnLayout.horizontalTitleResizeEnabled`：拖动标题列时是否允许横向扩展表格
 - `itemColumnLayout.savedLayout`：用户保存的列布局
 - `itemColumnLayout.originalLayout`：插件第一次应用预设前捕获的原始布局
 
@@ -81,7 +86,7 @@ Zotero Item Column Layout Optimizer 是一个用于优化 Zotero 条目列表列
 
 安装文件：
 
-- `dist/zotero-item-column-layout-plugin-0.2.0.xpi`
+- `dist/zotero-item-column-layout-plugin-0.3.0.xpi`
 
 ## 构建 XPI
 
@@ -93,7 +98,7 @@ bash build.sh
 
 构建产物会出现在：
 
-- `dist/zotero-item-column-layout-plugin-0.2.0.xpi`
+- `dist/zotero-item-column-layout-plugin-0.3.0.xpi`
 
 ## 兼容性
 
