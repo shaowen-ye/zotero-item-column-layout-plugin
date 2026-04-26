@@ -12,8 +12,10 @@ ItemColumnLayoutPlugin = {
     prefSavedLayout: "itemColumnLayout.savedLayout",
     prefOriginalLayout: "itemColumnLayout.originalLayout",
     prefLastPreset: "itemColumnLayout.lastPreset",
+    prefElasticTitleEnabled: "itemColumnLayout.elasticTitleEnabled",
     menuLabel: "条目列宽布局",
     autoLabel: "自动保持标题优先布局",
+    elasticTitleLabel: "Finder 式标题弹性列（实验）",
     titlePresetLabel: "应用标题优先布局",
     compactPresetLabel: "应用紧凑标题布局",
     balancedPresetLabel: "应用均衡信息布局",
@@ -72,8 +74,11 @@ ItemColumnLayoutPlugin = {
       resizeHandler: null,
       originalChangeCollectionTreeRow: null,
       patchedItemsView: null,
+      patchedVirtualizedTable: null,
+      originalVirtualizedHandlers: null,
       retryCount: 0,
-      applyTimer: null
+      applyTimer: null,
+      isApplyingPreset: false
     };
 
     this.addToolsMenu(window, state);
@@ -102,6 +107,7 @@ ItemColumnLayoutPlugin = {
     if (state.patchedItemsView && state.originalChangeCollectionTreeRow) {
       state.patchedItemsView.changeCollectionTreeRow = state.originalChangeCollectionTreeRow;
     }
+    this.unpatchVirtualizedTable(state);
     if (state.menu) {
       state.menu.remove();
     }
@@ -156,6 +162,22 @@ ItemColumnLayoutPlugin = {
       autoItem.setAttribute("checked", "true");
     }
     state.popup.appendChild(autoItem);
+
+    const elasticItem = this.createMenuItem(window, this.config.elasticTitleLabel, async () => {
+      const nextValue = !this.getElasticTitleEnabled();
+      this.setBoolPref(this.config.prefElasticTitleEnabled, nextValue);
+      if (nextValue) {
+        await this.applyPreset(window, this.getStringPref(this.config.prefLastPreset, "title"), { saveOriginal: true });
+      } else {
+        await this.releaseElasticTitleMode(window);
+      }
+    });
+    elasticItem.setAttribute("type", "checkbox");
+    if (this.getElasticTitleEnabled()) {
+      elasticItem.setAttribute("checked", "true");
+    }
+    elasticItem.disabled = !ready;
+    state.popup.appendChild(elasticItem);
 
     state.popup.appendChild(this.createSeparator(window));
 
@@ -225,14 +247,93 @@ ItemColumnLayoutPlugin = {
     state.originalChangeCollectionTreeRow = original;
     itemTree.changeCollectionTreeRow = async function (...args) {
       const result = await original.apply(this, args);
+      plugin.patchVirtualizedTable(window, state, plugin.getItemTree(window));
       if (plugin.getAutoEnabled()) {
         plugin.scheduleAutoApply(window, state, "collection change");
       }
       return result;
     };
+    this.patchVirtualizedTable(window, state, itemTree);
     if (this.getAutoEnabled()) {
       this.scheduleAutoApply(window, state, "item tree ready");
     }
+  },
+
+  patchVirtualizedTable(window, state, itemTree) {
+    const vt = itemTree && itemTree.tree;
+    if (!vt || state.patchedVirtualizedTable === vt) {
+      return;
+    }
+    this.unpatchVirtualizedTable(state);
+
+    const plugin = this;
+    const originalHandlers = {
+      handleResizerDragStop: vt._handleResizerDragStop,
+      handleColumnDragStop: vt._handleColumnDragStop,
+      resetColumns: vt._resetColumns
+    };
+
+    if (typeof originalHandlers.handleResizerDragStop === "function") {
+      vt._handleResizerDragStop = function (...args) {
+        const result = originalHandlers.handleResizerDragStop.apply(this, args);
+        plugin.afterColumnInteraction(window, state, "column resize");
+        return result;
+      };
+    }
+
+    if (typeof originalHandlers.handleColumnDragStop === "function") {
+      vt._handleColumnDragStop = function (...args) {
+        const result = originalHandlers.handleColumnDragStop.apply(this, args);
+        plugin.afterColumnInteraction(window, state, "column drag");
+        return result;
+      };
+    }
+
+    if (typeof originalHandlers.resetColumns === "function") {
+      vt._resetColumns = async function (...args) {
+        const result = await originalHandlers.resetColumns.apply(this, args);
+        plugin.afterColumnInteraction(window, state, "column reset");
+        return result;
+      };
+    }
+
+    state.patchedVirtualizedTable = vt;
+    state.originalVirtualizedHandlers = originalHandlers;
+    if (typeof vt.forceUpdate === "function") {
+      window.setTimeout(() => vt.forceUpdate(), 0);
+    }
+  },
+
+  unpatchVirtualizedTable(state) {
+    if (!state || !state.patchedVirtualizedTable || !state.originalVirtualizedHandlers) {
+      return;
+    }
+    const vt = state.patchedVirtualizedTable;
+    const handlers = state.originalVirtualizedHandlers;
+    if (handlers.handleResizerDragStop) {
+      vt._handleResizerDragStop = handlers.handleResizerDragStop;
+    }
+    if (handlers.handleColumnDragStop) {
+      vt._handleColumnDragStop = handlers.handleColumnDragStop;
+    }
+    if (handlers.resetColumns) {
+      vt._resetColumns = handlers.resetColumns;
+    }
+    state.patchedVirtualizedTable = null;
+    state.originalVirtualizedHandlers = null;
+  },
+
+  afterColumnInteraction(window, state, reason) {
+    if (!state) {
+      return;
+    }
+    if (state && state.isApplyingPreset) {
+      return;
+    }
+    if (!this.getAutoEnabled() || !this.getElasticTitleEnabled()) {
+      return;
+    }
+    this.scheduleAutoApply(window, state, reason);
   },
 
   scheduleAutoApply(window, state, reason) {
@@ -258,24 +359,33 @@ ItemColumnLayoutPlugin = {
       return false;
     }
 
-    if (options.saveOriginal) {
-      this.ensureOriginalLayout(window, itemTree);
-    }
-
-    if (presetID === "compact") {
-      await this.applyHiddenPrefs(itemTree, this.getCompactHiddenMap(itemTree));
-    }
-
-    const layout = this.calculateLayout(window, itemTree, presetID);
-    if (!layout || !Object.keys(layout.widths).length) {
-      if (options.showAlert) {
-        Zotero.alert(window, this.config.alertTitle, "没有找到可调整的可见列。");
-      }
-      return false;
+    const state = this.windowStates.get(window);
+    if (state) {
+      state.isApplyingPreset = true;
     }
 
     try {
+      if (options.saveOriginal) {
+        this.ensureOriginalLayout(window, itemTree);
+      }
+
+      if (presetID === "compact") {
+        await this.applyHiddenPrefs(itemTree, this.getCompactHiddenMap(itemTree));
+      }
+
+      const layout = this.calculateLayout(window, itemTree, presetID);
+      if (!layout || !Object.keys(layout.widths).length) {
+        if (options.showAlert) {
+          Zotero.alert(window, this.config.alertTitle, "没有找到可调整的可见列。");
+        }
+        return false;
+      }
+
       const vt = itemTree.tree;
+      this.patchVirtualizedTable(window, state || {}, itemTree);
+      if (this.getElasticTitleEnabled()) {
+        this.applyElasticTitleMode(itemTree, layout);
+      }
       vt._columns.onResize(layout.widths, true);
       if (typeof vt.rerender === "function") {
         vt.rerender();
@@ -293,6 +403,10 @@ ItemColumnLayoutPlugin = {
         Zotero.alert(window, this.config.alertTitle, `调整列宽失败：${error && error.message ? error.message : String(error)}`);
       }
       return false;
+    } finally {
+      if (state) {
+        state.isApplyingPreset = false;
+      }
     }
   },
 
@@ -343,9 +457,124 @@ ItemColumnLayoutPlugin = {
 
     return {
       presetID,
+      titleDataKey: titleColumn.dataKey,
       widths,
       containerWidth: available
     };
+  },
+
+  applyElasticTitleMode(itemTree, layout) {
+    const vt = itemTree && itemTree.tree;
+    if (!vt || !layout || !layout.titleDataKey || !vt._columns) {
+      return;
+    }
+    const columns = vt._getColumns();
+    for (const column of columns) {
+      this.rememberRuntimeColumnState(column);
+      if (column.hidden) {
+        continue;
+      }
+      if (column.dataKey === layout.titleDataKey) {
+        column.staticWidth = false;
+        column.fixedWidth = false;
+        column.minWidth = Math.max(160, Number(column.__itemColumnLayoutOriginal?.minWidth) || 30);
+        this.clearColumnFlexLock(vt, column.dataKey);
+        continue;
+      }
+      const width = layout.widths[column.dataKey] || Number(column.width) || this.getTargetColumnWidth(column, layout.presetID);
+      column.staticWidth = true;
+      column.width = width;
+      column.minWidth = width;
+      column.originalMinWidth = width;
+      column.originalWidth = width;
+    }
+  },
+
+  rememberRuntimeColumnState(column) {
+    if (column.__itemColumnLayoutOriginal) {
+      return;
+    }
+    column.__itemColumnLayoutOriginal = {
+      staticWidth: column.staticWidth,
+      fixedWidth: column.fixedWidth,
+      minWidth: column.minWidth,
+      originalMinWidth: column.originalMinWidth,
+      originalWidth: column.originalWidth
+    };
+  },
+
+  async releaseElasticTitleMode(window) {
+    const itemTree = await this.waitForItemTree(window);
+    if (!itemTree || !itemTree.tree || !itemTree.tree._columns) {
+      return;
+    }
+    const vt = itemTree.tree;
+    const widths = {};
+    for (const column of vt._getColumns()) {
+      const original = column.__itemColumnLayoutOriginal;
+      if (original) {
+        column.staticWidth = original.staticWidth;
+        column.fixedWidth = original.fixedWidth;
+        column.minWidth = original.minWidth;
+        column.originalMinWidth = original.originalMinWidth;
+        column.originalWidth = original.originalWidth;
+        delete column.__itemColumnLayoutOriginal;
+      }
+      this.clearColumnFlexLock(vt, column.dataKey);
+      if (!column.hidden && column.width) {
+        widths[column.dataKey] = column.width;
+      }
+    }
+    if (Object.keys(widths).length) {
+      vt._columns.onResize(widths, true);
+    }
+    this.refreshVirtualizedTable(vt);
+  },
+
+  clearAllColumnFlexLocks(itemTree) {
+    const vt = itemTree && itemTree.tree;
+    if (!vt || !vt._columns || typeof vt._getColumns !== "function") {
+      return;
+    }
+    for (const column of vt._getColumns()) {
+      this.clearColumnFlexLock(vt, column.dataKey);
+    }
+    this.refreshVirtualizedTable(vt);
+  },
+
+  refreshVirtualizedTable(vt) {
+    if (!vt) {
+      return;
+    }
+    if (typeof vt.rerender === "function") {
+      vt.rerender();
+    } else if (typeof vt.invalidate === "function") {
+      vt.invalidate();
+    }
+  },
+
+  clearColumnFlexLock(vt, dataKey) {
+    try {
+      if (!vt || !vt._columns || !vt._columns._stylesheet || !vt._columns._columnStyleMap) {
+        return;
+      }
+      const escapedDataKey = typeof CSS !== "undefined" && CSS.escape
+        ? CSS.escape(dataKey)
+        : String(dataKey).replace(/[^a-zA-Z0-9_-]/g, "\\$&");
+      const styleIndex = vt._columns._columnStyleMap[escapedDataKey];
+      if (typeof styleIndex !== "number") {
+        return;
+      }
+      const rule = vt._columns._stylesheet.sheet.cssRules[styleIndex];
+      if (!rule || !rule.style) {
+        return;
+      }
+      rule.style.removeProperty("flex");
+      rule.style.removeProperty("min-width");
+      rule.style.removeProperty("max-width");
+    } catch (error) {
+      this.log(`Unable to clear flex lock for ${dataKey}: ${error}`);
+    }
   },
 
   shrinkColumns(widths, columns, overflow) {
@@ -616,10 +845,9 @@ ItemColumnLayoutPlugin = {
     }
     const currentItemTree = this.getItemTree(window);
     if (currentItemTree && currentItemTree.tree && currentItemTree.tree._columns) {
+      this.clearAllColumnFlexLocks(currentItemTree);
       currentItemTree.tree._columns.onResize(widths, true);
-      if (typeof currentItemTree.tree.rerender === "function") {
-        currentItemTree.tree.rerender();
-      }
+      this.refreshVirtualizedTable(currentItemTree.tree);
     }
   },
 
@@ -629,11 +857,12 @@ ItemColumnLayoutPlugin = {
       Zotero.alert(window, this.config.alertTitle, "当前条目列表尚未加载，无法恢复默认布局。");
       return;
     }
-    const confirmed = window.confirm("这会清除当前视图的列宽、列顺序和列显示偏好，并关闭自动标题优先布局。是否继续？");
+    const confirmed = window.confirm("这会清除当前视图的列宽、列顺序和列显示偏好，并关闭自动标题优先布局和 Finder 式标题弹性列。是否继续？");
     if (!confirmed) {
       return;
     }
     this.setBoolPref(this.config.prefAutoEnabled, false);
+    this.setBoolPref(this.config.prefElasticTitleEnabled, false);
     itemTree._columnPrefs = {};
     if (typeof itemTree._writeColumnPrefsToFile === "function") {
       await itemTree._writeColumnPrefsToFile(true);
@@ -642,6 +871,7 @@ ItemColumnLayoutPlugin = {
     if (typeof itemTree._resetColumns === "function") {
       await itemTree._resetColumns();
     }
+    this.clearAllColumnFlexLocks(this.getItemTree(window) || itemTree);
     Zotero.alert(window, this.config.alertTitle, "已恢复 Zotero 默认列布局。");
   },
 
@@ -753,6 +983,10 @@ ItemColumnLayoutPlugin = {
 
   getAutoEnabled() {
     return this.getBoolPref(this.config.prefAutoEnabled, true);
+  },
+
+  getElasticTitleEnabled() {
+    return this.getBoolPref(this.config.prefElasticTitleEnabled, true);
   },
 
   hasPrefValue(prefKey) {

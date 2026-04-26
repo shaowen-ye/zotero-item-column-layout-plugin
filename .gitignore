@@ -1,3 +1,4 @@
 .DS_Store
 dist/*.xpi
 !dist/zotero-item-column-layout-plugin-0.1.0.xpi
+!dist/zotero-item-column-layout-plugin-0.2.0.xpi
