@@ -12,13 +12,10 @@ ItemColumnLayoutPlugin = {
     prefSavedLayout: "itemColumnLayout.savedLayout",
     prefOriginalLayout: "itemColumnLayout.originalLayout",
     prefLastPreset: "itemColumnLayout.lastPreset",
-    prefElasticTitleEnabled: "itemColumnLayout.elasticTitleEnabled",
-    prefHorizontalTitleResizeEnabled: "itemColumnLayout.horizontalTitleResizeEnabled",
     menuLabel: "条目列宽布局",
     autoLabel: "自动保持标题优先布局",
-    elasticTitleLabel: "Finder 式标题弹性列（实验）",
-    horizontalTitleResizeLabel: "拖动标题列时横向扩展（实验）",
     titlePresetLabel: "应用标题优先布局",
+    maximizeTitleLabel: "最大化标题列",
     compactPresetLabel: "应用紧凑标题布局",
     balancedPresetLabel: "应用均衡信息布局",
     saveLabel: "保存当前布局",
@@ -68,20 +65,13 @@ ItemColumnLayoutPlugin = {
       return;
     }
 
-    const document = window.document;
     const state = {
       separator: null,
       menu: null,
       popup: null,
-      style: this.injectStyles(document),
       resizeHandler: null,
       originalChangeCollectionTreeRow: null,
       patchedItemsView: null,
-      patchedVirtualizedTable: null,
-      originalVirtualizedHandlers: null,
-      finderResize: null,
-      horizontalScrollElement: null,
-      horizontalScrollListener: null,
       retryCount: 0,
       applyTimer: null,
       isApplyingPreset: false
@@ -113,17 +103,11 @@ ItemColumnLayoutPlugin = {
     if (state.patchedItemsView && state.originalChangeCollectionTreeRow) {
       state.patchedItemsView.changeCollectionTreeRow = state.originalChangeCollectionTreeRow;
     }
-    this.unpatchVirtualizedTable(state);
-    this.teardownHorizontalScrollSync(state);
-    this.disableHorizontalTableMode(window);
     if (state.menu) {
       state.menu.remove();
     }
     if (state.separator) {
       state.separator.remove();
-    }
-    if (state.style) {
-      state.style.remove();
     }
 
     this.windowStates.delete(window);
@@ -165,46 +149,17 @@ ItemColumnLayoutPlugin = {
       const nextValue = !this.getAutoEnabled();
       this.setBoolPref(this.config.prefAutoEnabled, nextValue);
       if (nextValue) {
-        await this.applyPreset(window, "title", { saveOriginal: true });
+        await this.applyPreset(window, this.getStringPref(this.config.prefLastPreset, "title"), {
+          saveOriginal: true
+        });
       }
     });
     autoItem.setAttribute("type", "checkbox");
     if (this.getAutoEnabled()) {
       autoItem.setAttribute("checked", "true");
     }
+    autoItem.disabled = !ready;
     state.popup.appendChild(autoItem);
-
-    const elasticItem = this.createMenuItem(window, this.config.elasticTitleLabel, async () => {
-      const nextValue = !this.getElasticTitleEnabled();
-      this.setBoolPref(this.config.prefElasticTitleEnabled, nextValue);
-      if (nextValue) {
-        await this.applyPreset(window, this.getStringPref(this.config.prefLastPreset, "title"), { saveOriginal: true });
-      } else {
-        await this.releaseElasticTitleMode(window);
-      }
-    });
-    elasticItem.setAttribute("type", "checkbox");
-    if (this.getElasticTitleEnabled()) {
-      elasticItem.setAttribute("checked", "true");
-    }
-    elasticItem.disabled = !ready;
-    state.popup.appendChild(elasticItem);
-
-    const horizontalItem = this.createMenuItem(window, this.config.horizontalTitleResizeLabel, async () => {
-      const nextValue = !this.getHorizontalTitleResizeEnabled();
-      this.setBoolPref(this.config.prefHorizontalTitleResizeEnabled, nextValue);
-      if (!nextValue) {
-        this.disableHorizontalTableMode(window);
-      } else {
-        await this.applyPreset(window, this.getStringPref(this.config.prefLastPreset, "title"), { saveOriginal: true });
-      }
-    });
-    horizontalItem.setAttribute("type", "checkbox");
-    if (this.getHorizontalTitleResizeEnabled()) {
-      horizontalItem.setAttribute("checked", "true");
-    }
-    horizontalItem.disabled = !ready;
-    state.popup.appendChild(horizontalItem);
 
     state.popup.appendChild(this.createSeparator(window));
 
@@ -213,6 +168,12 @@ ItemColumnLayoutPlugin = {
     });
     titleItem.disabled = !ready;
     state.popup.appendChild(titleItem);
+
+    const maximizeItem = this.createMenuItem(window, this.config.maximizeTitleLabel, () => {
+      this.applyPreset(window, "maximize", { saveOriginal: true, showAlert: true });
+    });
+    maximizeItem.disabled = !ready;
+    state.popup.appendChild(maximizeItem);
 
     const compactItem = this.createMenuItem(window, this.config.compactPresetLabel, () => {
       this.applyPreset(window, "compact", { saveOriginal: true, showAlert: true });
@@ -232,11 +193,15 @@ ItemColumnLayoutPlugin = {
     saveItem.disabled = !ready;
     state.popup.appendChild(saveItem);
 
-    const restoreSavedItem = this.createMenuItem(window, this.config.restoreSavedLabel, () => this.restoreStoredLayout(window, this.config.prefSavedLayout, "保存的布局"));
+    const restoreSavedItem = this.createMenuItem(window, this.config.restoreSavedLabel, () => {
+      this.restoreStoredLayout(window, this.config.prefSavedLayout, "保存的布局");
+    });
     restoreSavedItem.disabled = !ready || !this.hasPrefValue(this.config.prefSavedLayout);
     state.popup.appendChild(restoreSavedItem);
 
-    const restoreOriginalItem = this.createMenuItem(window, this.config.restoreOriginalLabel, () => this.restoreStoredLayout(window, this.config.prefOriginalLayout, "首次安装前布局"));
+    const restoreOriginalItem = this.createMenuItem(window, this.config.restoreOriginalLabel, () => {
+      this.restoreStoredLayout(window, this.config.prefOriginalLayout, "首次安装前布局");
+    });
     restoreOriginalItem.disabled = !ready || !this.hasPrefValue(this.config.prefOriginalLayout);
     state.popup.appendChild(restoreOriginalItem);
 
@@ -274,235 +239,15 @@ ItemColumnLayoutPlugin = {
     state.originalChangeCollectionTreeRow = original;
     itemTree.changeCollectionTreeRow = async function (...args) {
       const result = await original.apply(this, args);
-      plugin.patchVirtualizedTable(window, state, plugin.getItemTree(window));
       if (plugin.getAutoEnabled()) {
         plugin.scheduleAutoApply(window, state, "collection change");
       }
       return result;
     };
-    this.patchVirtualizedTable(window, state, itemTree);
+
     if (this.getAutoEnabled()) {
       this.scheduleAutoApply(window, state, "item tree ready");
     }
-  },
-
-  patchVirtualizedTable(window, state, itemTree) {
-    const vt = itemTree && itemTree.tree;
-    if (!vt || state.patchedVirtualizedTable === vt) {
-      return;
-    }
-    this.unpatchVirtualizedTable(state);
-
-    const plugin = this;
-    const originalHandlers = {
-      handleResizerDragStart: vt._handleResizerDragStart,
-      handleResizerDrag: vt._handleResizerDrag,
-      handleResizerDragStop: vt._handleResizerDragStop,
-      handleColumnDragStop: vt._handleColumnDragStop,
-      resetColumns: vt._resetColumns
-    };
-
-    if (typeof originalHandlers.handleResizerDragStart === "function") {
-      vt._handleResizerDragStart = function (index, event) {
-        if (plugin.shouldUseFinderResize(window, this, index)) {
-          return plugin.handleFinderResizeStart(window, state, this, index, event);
-        }
-        return originalHandlers.handleResizerDragStart.apply(this, [index, event]);
-      };
-    }
-
-    if (typeof originalHandlers.handleResizerDrag === "function") {
-      vt._handleResizerDrag = function (event) {
-        if (state.finderResize) {
-          return plugin.handleFinderResizeDrag(window, state, this, event, false);
-        }
-        return originalHandlers.handleResizerDrag.apply(this, [event]);
-      };
-    }
-
-    if (typeof originalHandlers.handleResizerDragStop === "function") {
-      vt._handleResizerDragStop = function (...args) {
-        if (state.finderResize) {
-          return plugin.handleFinderResizeDrag(window, state, this, args[0], true);
-        }
-        const result = originalHandlers.handleResizerDragStop.apply(this, args);
-        plugin.afterColumnInteraction(window, state, "column resize");
-        return result;
-      };
-    }
-
-    if (typeof originalHandlers.handleColumnDragStop === "function") {
-      vt._handleColumnDragStop = function (...args) {
-        const result = originalHandlers.handleColumnDragStop.apply(this, args);
-        plugin.afterColumnInteraction(window, state, "column drag");
-        return result;
-      };
-    }
-
-    if (typeof originalHandlers.resetColumns === "function") {
-      vt._resetColumns = async function (...args) {
-        const result = await originalHandlers.resetColumns.apply(this, args);
-        plugin.afterColumnInteraction(window, state, "column reset");
-        return result;
-      };
-    }
-
-    state.patchedVirtualizedTable = vt;
-    state.originalVirtualizedHandlers = originalHandlers;
-    if (typeof vt.forceUpdate === "function") {
-      window.setTimeout(() => vt.forceUpdate(), 0);
-    }
-  },
-
-  unpatchVirtualizedTable(state) {
-    if (!state || !state.patchedVirtualizedTable || !state.originalVirtualizedHandlers) {
-      return;
-    }
-    const vt = state.patchedVirtualizedTable;
-    const handlers = state.originalVirtualizedHandlers;
-    if (handlers.handleResizerDragStart) {
-      vt._handleResizerDragStart = handlers.handleResizerDragStart;
-    }
-    if (handlers.handleResizerDrag) {
-      vt._handleResizerDrag = handlers.handleResizerDrag;
-    }
-    if (handlers.handleResizerDragStop) {
-      vt._handleResizerDragStop = handlers.handleResizerDragStop;
-    }
-    if (handlers.handleColumnDragStop) {
-      vt._handleColumnDragStop = handlers.handleColumnDragStop;
-    }
-    if (handlers.resetColumns) {
-      vt._resetColumns = handlers.resetColumns;
-    }
-    state.patchedVirtualizedTable = null;
-    state.originalVirtualizedHandlers = null;
-    state.finderResize = null;
-  },
-
-  shouldUseFinderResize(window, vt, index) {
-    if (!this.getElasticTitleEnabled() || !this.getHorizontalTitleResizeEnabled()) {
-      return false;
-    }
-    const columns = this.getVisibleColumnsFromVirtualizedTable(vt);
-    const leftColumn = columns[index - 1];
-    if (!leftColumn) {
-      return false;
-    }
-    return leftColumn.dataKey === "title" || Boolean(leftColumn.primary);
-  },
-
-  handleFinderResizeStart(window, state, vt, index, event) {
-    if (!event || event.button !== 0) {
-      return false;
-    }
-    event.stopPropagation();
-    vt.isHeaderMouseUp = false;
-    const data = this.getFinderResizeData(window, vt, index, event);
-    if (!data) {
-      return false;
-    }
-    state.finderResize = data;
-    this.setupHorizontalScrollSync(window, state, vt);
-    this.setHorizontalTableWidth(window, vt, data.startTotalWidth);
-    if (typeof vt.setState === "function") {
-      vt.setState({ resizing: index });
-    }
-    vt._isMouseDrag = true;
-    return true;
-  },
-
-  handleFinderResizeDrag(window, state, vt, event, storePrefs) {
-    if (!state.finderResize || !event) {
-      return false;
-    }
-    event.stopPropagation();
-    const resize = state.finderResize;
-    const contentX = this.getContentXForEvent(window, vt, event);
-    const minTitleWidth = Math.max(180, resize.titleMinWidth || 0);
-    const newTitleWidth = Math.max(minTitleWidth, Math.round(contentX - resize.titleStart));
-    const widths = Object.assign({}, resize.startWidths, {
-      [resize.titleDataKey]: newTitleWidth
-    });
-    const totalWidth = Object.values(widths).reduce((sum, width) => sum + Number(width || 0), 0);
-    this.setHorizontalTableWidth(window, vt, totalWidth);
-    vt._columns.onResize(widths, Boolean(storePrefs));
-    this.refreshVirtualizedTable(vt);
-    if (storePrefs) {
-      state.finderResize = null;
-      if (typeof vt.setState === "function") {
-        vt.setState({ resizing: null });
-      }
-    }
-    return true;
-  },
-
-  getFinderResizeData(window, vt, index, event) {
-    const columns = this.getVisibleColumnsFromVirtualizedTable(vt);
-    const titleColumn = columns[index - 1];
-    if (!titleColumn) {
-      return null;
-    }
-    const widths = this.getCurrentVisibleColumnWidths(window, vt, columns);
-    let titleStart = 0;
-    for (const column of columns) {
-      if (column.dataKey === titleColumn.dataKey) {
-        break;
-      }
-      titleStart += widths[column.dataKey] || 0;
-    }
-    return {
-      titleDataKey: titleColumn.dataKey,
-      titleStart,
-      titleMinWidth: Number(titleColumn.minWidth) || 180,
-      startWidths: widths,
-      startTotalWidth: Object.values(widths).reduce((sum, width) => sum + Number(width || 0), 0),
-      startContentX: this.getContentXForEvent(window, vt, event)
-    };
-  },
-
-  getVisibleColumnsFromVirtualizedTable(vt) {
-    if (!vt || typeof vt._getColumns !== "function") {
-      return [];
-    }
-    return vt._getColumns().filter((column) => !column.hidden).sort((a, b) => a.ordinal - b.ordinal);
-  },
-
-  getCurrentVisibleColumnWidths(window, vt, columns) {
-    const widths = {};
-    const document = window.document;
-    for (const column of columns) {
-      const cell = document.querySelector(`#${vt.props.id} .virtualized-table-header .cell.${this.escapeCSS(window, column.dataKey)}`);
-      const rect = cell && cell.getBoundingClientRect();
-      widths[column.dataKey] = rect && rect.width ? Math.round(rect.width) : Math.round(Number(column.width) || this.getTargetColumnWidth(column, "title"));
-    }
-    return widths;
-  },
-
-  getContentXForEvent(window, vt, event) {
-    const document = window.document;
-    const table = document.getElementById(vt.props.id)
-      || document.querySelector(`#${vt.props.id}`)
-      || document.querySelector("#zotero-items-tree .virtualized-table");
-    if (!table) {
-      return 0;
-    }
-    const rect = table.getBoundingClientRect();
-    const scroller = this.getHorizontalScroller(window, vt);
-    return event.clientX - rect.left + (scroller ? scroller.scrollLeft : 0);
-  },
-
-  afterColumnInteraction(window, state, reason) {
-    if (!state) {
-      return;
-    }
-    if (state && state.isApplyingPreset) {
-      return;
-    }
-    if (!this.getAutoEnabled() || !this.getElasticTitleEnabled()) {
-      return;
-    }
-    this.scheduleAutoApply(window, state, reason);
   },
 
   scheduleAutoApply(window, state, reason) {
@@ -535,10 +280,10 @@ ItemColumnLayoutPlugin = {
 
     try {
       if (options.saveOriginal) {
-        this.ensureOriginalLayout(window, itemTree);
+        this.ensureOriginalLayout(itemTree);
       }
 
-      if (presetID === "compact") {
+      if (presetID === "compact" || presetID === "maximize") {
         await this.applyHiddenPrefs(itemTree, this.getCompactHiddenMap(itemTree));
       }
 
@@ -551,24 +296,8 @@ ItemColumnLayoutPlugin = {
       }
 
       const vt = itemTree.tree;
-      this.patchVirtualizedTable(window, state || {}, itemTree);
-      if (this.getElasticTitleEnabled()) {
-        this.applyElasticTitleMode(itemTree, layout);
-      }
-      if (this.getHorizontalTitleResizeEnabled()) {
-        this.setupHorizontalScrollSync(window, state || {}, vt);
-        this.setHorizontalTableWidth(
-          window,
-          vt,
-          Object.values(layout.widths).reduce((sum, width) => sum + Number(width || 0), 0)
-        );
-      }
       vt._columns.onResize(layout.widths, true);
-      if (typeof vt.rerender === "function") {
-        vt.rerender();
-      } else if (typeof vt.invalidate === "function") {
-        vt.invalidate();
-      }
+      this.refreshVirtualizedTable(vt);
       this.setStringPref(this.config.prefLastPreset, presetID);
       if (options.showAlert) {
         Zotero.alert(window, this.config.alertTitle, `已应用：${this.getPresetName(presetID)}。`);
@@ -602,7 +331,7 @@ ItemColumnLayoutPlugin = {
       return null;
     }
 
-    const containerWidth = this.getItemTreeWidth(window, itemTree);
+    const containerWidth = this.getItemTreeWidth(window);
     const fixedColumns = visibleColumns.filter((column) => column.dataKey !== titleColumn.dataKey);
     const preset = this.getPresetConfig(presetID);
     const widths = {};
@@ -630,7 +359,7 @@ ItemColumnLayoutPlugin = {
       titleWidth = Math.max(preset.titleFloor, Math.floor(available * preset.titleRatio));
     }
 
-    widths[titleColumn.dataKey] = titleWidth;
+    widths[titleColumn.dataKey] = Math.round(titleWidth);
 
     return {
       presetID,
@@ -638,201 +367,6 @@ ItemColumnLayoutPlugin = {
       widths,
       containerWidth: available
     };
-  },
-
-  applyElasticTitleMode(itemTree, layout) {
-    const vt = itemTree && itemTree.tree;
-    if (!vt || !layout || !layout.titleDataKey || !vt._columns) {
-      return;
-    }
-    const columns = vt._getColumns();
-    for (const column of columns) {
-      this.rememberRuntimeColumnState(column);
-      if (column.hidden) {
-        continue;
-      }
-      if (column.dataKey === layout.titleDataKey) {
-        column.staticWidth = false;
-        column.fixedWidth = false;
-        column.minWidth = Math.max(160, Number(column.__itemColumnLayoutOriginal?.minWidth) || 30);
-        this.clearColumnFlexLock(vt, column.dataKey);
-        continue;
-      }
-      const width = layout.widths[column.dataKey] || Number(column.width) || this.getTargetColumnWidth(column, layout.presetID);
-      column.staticWidth = true;
-      column.width = width;
-      column.minWidth = width;
-      column.originalMinWidth = width;
-      column.originalWidth = width;
-    }
-  },
-
-  rememberRuntimeColumnState(column) {
-    if (column.__itemColumnLayoutOriginal) {
-      return;
-    }
-    column.__itemColumnLayoutOriginal = {
-      staticWidth: column.staticWidth,
-      fixedWidth: column.fixedWidth,
-      minWidth: column.minWidth,
-      originalMinWidth: column.originalMinWidth,
-      originalWidth: column.originalWidth
-    };
-  },
-
-  async releaseElasticTitleMode(window) {
-    const itemTree = await this.waitForItemTree(window);
-    if (!itemTree || !itemTree.tree || !itemTree.tree._columns) {
-      return;
-    }
-    const vt = itemTree.tree;
-    const widths = {};
-    for (const column of vt._getColumns()) {
-      const original = column.__itemColumnLayoutOriginal;
-      if (original) {
-        column.staticWidth = original.staticWidth;
-        column.fixedWidth = original.fixedWidth;
-        column.minWidth = original.minWidth;
-        column.originalMinWidth = original.originalMinWidth;
-        column.originalWidth = original.originalWidth;
-        delete column.__itemColumnLayoutOriginal;
-      }
-      this.clearColumnFlexLock(vt, column.dataKey);
-      if (!column.hidden && column.width) {
-        widths[column.dataKey] = column.width;
-      }
-    }
-    if (Object.keys(widths).length) {
-      vt._columns.onResize(widths, true);
-    }
-    this.refreshVirtualizedTable(vt);
-  },
-
-  clearAllColumnFlexLocks(itemTree) {
-    const vt = itemTree && itemTree.tree;
-    if (!vt || !vt._columns || typeof vt._getColumns !== "function") {
-      return;
-    }
-    for (const column of vt._getColumns()) {
-      this.clearColumnFlexLock(vt, column.dataKey);
-    }
-    this.refreshVirtualizedTable(vt);
-  },
-
-  refreshVirtualizedTable(vt) {
-    if (!vt) {
-      return;
-    }
-    if (typeof vt.rerender === "function") {
-      vt.rerender();
-    } else if (typeof vt.invalidate === "function") {
-      vt.invalidate();
-    }
-  },
-
-  setHorizontalTableWidth(window, vt, width) {
-    if (!this.getHorizontalTitleResizeEnabled()) {
-      return;
-    }
-    const root = this.getItemsTreeRoot(window);
-    if (!root) {
-      return;
-    }
-    const viewportWidth = this.getItemTreeViewportWidth(window, vt);
-    const tableWidth = Math.max(Math.ceil(width || 0), viewportWidth);
-    root.classList.add("item-column-layout-horizontal");
-    root.style.setProperty("--item-column-layout-table-width", `${tableWidth}px`);
-  },
-
-  disableHorizontalTableMode(window) {
-    const root = this.getItemsTreeRoot(window);
-    if (!root) {
-      return;
-    }
-    root.classList.remove("item-column-layout-horizontal");
-    root.style.removeProperty("--item-column-layout-table-width");
-    root.style.removeProperty("--item-column-layout-scroll-left");
-  },
-
-  setupHorizontalScrollSync(window, state, vt) {
-    const scroller = this.getHorizontalScroller(window, vt);
-    if (!scroller || !state) {
-      return;
-    }
-    if (state.horizontalScrollElement === scroller) {
-      this.syncHorizontalHeader(window, scroller);
-      return;
-    }
-    this.teardownHorizontalScrollSync(state);
-    const listener = () => this.syncHorizontalHeader(window, scroller);
-    scroller.addEventListener("scroll", listener);
-    state.horizontalScrollElement = scroller;
-    state.horizontalScrollListener = listener;
-    this.syncHorizontalHeader(window, scroller);
-  },
-
-  teardownHorizontalScrollSync(state) {
-    if (!state || !state.horizontalScrollElement || !state.horizontalScrollListener) {
-      return;
-    }
-    state.horizontalScrollElement.removeEventListener("scroll", state.horizontalScrollListener);
-    state.horizontalScrollElement = null;
-    state.horizontalScrollListener = null;
-  },
-
-  syncHorizontalHeader(window, scroller) {
-    const root = this.getItemsTreeRoot(window);
-    if (!root || !scroller) {
-      return;
-    }
-    root.style.setProperty("--item-column-layout-scroll-left", `${scroller.scrollLeft || 0}px`);
-  },
-
-  getHorizontalScroller(window, vt) {
-    const document = window.document;
-    if (vt && vt._jsWindowID) {
-      const element = document.getElementById(vt._jsWindowID);
-      if (element) {
-        return element;
-      }
-    }
-    return document.querySelector("#zotero-items-tree .virtualized-table-body");
-  },
-
-  getItemsTreeRoot(window) {
-    return window.document.getElementById("zotero-items-tree");
-  },
-
-  getItemTreeViewportWidth(window, vt) {
-    const scroller = this.getHorizontalScroller(window, vt);
-    if (scroller && scroller.clientWidth) {
-      return Math.max(640, Math.floor(scroller.clientWidth));
-    }
-    const pane = window.document.querySelector("#zotero-items-pane");
-    const rect = pane && pane.getBoundingClientRect();
-    return Math.max(640, Math.floor(rect && rect.width ? rect.width : 1200));
-  },
-
-  clearColumnFlexLock(vt, dataKey) {
-    try {
-      if (!vt || !vt._columns || !vt._columns._stylesheet || !vt._columns._columnStyleMap) {
-        return;
-      }
-      const escapedDataKey = this.escapeCSS(null, dataKey);
-      const styleIndex = vt._columns._columnStyleMap[escapedDataKey];
-      if (typeof styleIndex !== "number") {
-        return;
-      }
-      const rule = vt._columns._stylesheet.sheet.cssRules[styleIndex];
-      if (!rule || !rule.style) {
-        return;
-      }
-      rule.style.removeProperty("flex");
-      rule.style.removeProperty("min-width");
-      rule.style.removeProperty("max-width");
-    } catch (error) {
-      this.log(`Unable to clear flex lock for ${dataKey}: ${error}`);
-    }
   },
 
   shrinkColumns(widths, columns, overflow) {
@@ -878,6 +412,13 @@ ItemColumnLayoutPlugin = {
         titleRatio: 0.62
       };
     }
+    if (presetID === "maximize") {
+      return {
+        titleMin: 680,
+        titleFloor: 420,
+        titleRatio: 0.72
+      };
+    }
     return {
       titleMin: 520,
       titleFloor: 320,
@@ -886,6 +427,9 @@ ItemColumnLayoutPlugin = {
   },
 
   getPresetName(presetID) {
+    if (presetID === "maximize") {
+      return "最大化标题列";
+    }
     if (presetID === "compact") {
       return "紧凑标题布局";
     }
@@ -942,6 +486,9 @@ ItemColumnLayoutPlugin = {
     }
     if (presetID === "compact") {
       width = Math.round(width * 0.9);
+    }
+    if (presetID === "maximize") {
+      width = Math.round(width * 0.78);
     }
     return Math.max(this.getMinimumColumnWidth(column), width);
   },
@@ -1049,7 +596,7 @@ ItemColumnLayoutPlugin = {
     Zotero.alert(window, this.config.alertTitle, "已保存当前列宽、显示状态和列顺序。");
   },
 
-  ensureOriginalLayout(window, itemTree) {
+  ensureOriginalLayout(itemTree) {
     if (this.hasPrefValue(this.config.prefOriginalLayout)) {
       return;
     }
@@ -1103,7 +650,6 @@ ItemColumnLayoutPlugin = {
     }
     const currentItemTree = this.getItemTree(window);
     if (currentItemTree && currentItemTree.tree && currentItemTree.tree._columns) {
-      this.clearAllColumnFlexLocks(currentItemTree);
       currentItemTree.tree._columns.onResize(widths, true);
       this.refreshVirtualizedTable(currentItemTree.tree);
     }
@@ -1115,13 +661,11 @@ ItemColumnLayoutPlugin = {
       Zotero.alert(window, this.config.alertTitle, "当前条目列表尚未加载，无法恢复默认布局。");
       return;
     }
-    const confirmed = window.confirm("这会清除当前视图的列宽、列顺序和列显示偏好，并关闭自动标题优先布局、Finder 式标题弹性列和标题横向扩展。是否继续？");
+    const confirmed = window.confirm("这会清除当前视图的列宽、列顺序和列显示偏好，并关闭自动标题优先布局。是否继续？");
     if (!confirmed) {
       return;
     }
     this.setBoolPref(this.config.prefAutoEnabled, false);
-    this.setBoolPref(this.config.prefElasticTitleEnabled, false);
-    this.setBoolPref(this.config.prefHorizontalTitleResizeEnabled, false);
     itemTree._columnPrefs = {};
     if (typeof itemTree._writeColumnPrefsToFile === "function") {
       await itemTree._writeColumnPrefsToFile(true);
@@ -1130,8 +674,7 @@ ItemColumnLayoutPlugin = {
     if (typeof itemTree._resetColumns === "function") {
       await itemTree._resetColumns();
     }
-    this.clearAllColumnFlexLocks(this.getItemTree(window) || itemTree);
-    this.disableHorizontalTableMode(window);
+    this.refreshVirtualizedTable(itemTree.tree);
     Zotero.alert(window, this.config.alertTitle, "已恢复 Zotero 默认列布局。");
   },
 
@@ -1199,32 +742,24 @@ ItemColumnLayoutPlugin = {
     return this.getItemTree(window);
   },
 
-  getItemTreeWidth(window, itemTree) {
-    return this.getItemTreeViewportWidth(window, itemTree && itemTree.tree);
+  getItemTreeWidth(window) {
+    const document = window.document;
+    const pane = document.querySelector("#zotero-items-pane")
+      || document.querySelector("#zotero-items-tree")
+      || document.querySelector("#items-pane");
+    const rect = pane && pane.getBoundingClientRect();
+    return Math.max(640, Math.floor(rect && rect.width ? rect.width : 1200));
   },
 
-  injectStyles(document) {
-    const style = document.createElement("style");
-    style.id = "item-column-layout-plugin-style";
-    style.textContent = `
-      #zotero-items-tree.item-column-layout-horizontal .virtualized-table-body {
-        overflow-x: auto !important;
-      }
-
-      #zotero-items-tree.item-column-layout-horizontal .virtualized-table-header,
-      #zotero-items-tree.item-column-layout-horizontal .windowed-list,
-      #zotero-items-tree.item-column-layout-horizontal .row {
-        width: var(--item-column-layout-table-width, 100%) !important;
-        min-width: var(--item-column-layout-table-width, 100%) !important;
-        max-width: none !important;
-      }
-
-      #zotero-items-tree.item-column-layout-horizontal .virtualized-table-header {
-        transform: translateX(calc(-1 * var(--item-column-layout-scroll-left, 0px)));
-      }
-    `;
-    document.documentElement.appendChild(style);
-    return style;
+  refreshVirtualizedTable(vt) {
+    if (!vt) {
+      return;
+    }
+    if (typeof vt.rerender === "function") {
+      vt.rerender();
+    } else if (typeof vt.invalidate === "function") {
+      vt.invalidate();
+    }
   },
 
   createXULElement(document, tagName) {
@@ -1256,22 +791,6 @@ ItemColumnLayoutPlugin = {
 
   getAutoEnabled() {
     return this.getBoolPref(this.config.prefAutoEnabled, true);
-  },
-
-  getElasticTitleEnabled() {
-    return this.getBoolPref(this.config.prefElasticTitleEnabled, true);
-  },
-
-  getHorizontalTitleResizeEnabled() {
-    return this.getBoolPref(this.config.prefHorizontalTitleResizeEnabled, true);
-  },
-
-  escapeCSS(window, value) {
-    const css = window && window.CSS ? window.CSS : (typeof CSS !== "undefined" ? CSS : null);
-    if (css && typeof css.escape === "function") {
-      return css.escape(String(value));
-    }
-    return String(value).replace(/[^a-zA-Z0-9_-]/g, "\\$&");
   },
 
   hasPrefValue(prefKey) {
